@@ -20,9 +20,9 @@ class GuruKehadiranReportService
         6 => 'Sabtu',
     ];
 
-    public function build(Carbon $start, Carbon $end): array
+    public function build(Carbon $start, Carbon $end, ?string $role = null): array
     {
-        $grid = $this->buildGrid($start, $end);
+        $grid = $this->buildGrid($start, $end, $role);
         $detail = collect();
 
         foreach ($grid['teachers'] as $teacher) {
@@ -37,6 +37,7 @@ class GuruKehadiranReportService
                     'Hari' => self::DAY_NAMES[$date->dayOfWeekIso],
                     'Nama Guru' => $teacher['name'],
                     'Kode Guru' => $teacher['code'],
+                    'Role' => $teacher['role'] ?? '-',
                     'Jadwal' => $day['required'] ? 'Wajib' : 'Opsional / Tidak terjadwal',
                     'Status' => $day['status'],
                     'Jam Masuk' => $day['in'] ?: '-',
@@ -45,20 +46,25 @@ class GuruKehadiranReportService
             }
         }
 
-        return ['detail' => $detail, 'summary' => collect($grid['summary'])];
+        return [
+            'detail' => $detail,
+            'summary' => collect($grid['summary']),
+            'role' => $grid['role'] ?? null,
+        ];
     }
 
     /**
      * Struktur data yang dipakai oleh template Excel.
      * Hari tanpa jadwal dan tanpa absensi sengaja dikosongkan.
      */
-    public function buildGrid(Carbon $start, Carbon $end): array
+    public function buildGrid(Carbon $start, Carbon $end, ?string $role = null): array
     {
         $end = $end->greaterThan(now()) ? now()->copy()->startOfDay() : $end->copy()->startOfDay();
         $start = $start->copy()->startOfDay();
+        $role = $this->normalizeRole($role);
 
         if ($start->greaterThan($end)) {
-            return ['dates' => [], 'teachers' => [], 'summary' => []];
+            return ['dates' => [], 'teachers' => [], 'summary' => [], 'role' => $role];
         }
 
         $dates = [];
@@ -70,23 +76,44 @@ class GuruKehadiranReportService
         }
 
         $schedules = JadwalGuru::with('hari')->orderBy('id')->get();
-        $codes = $schedules->pluck('kode_guru')->filter()->map(fn ($value) => (string) $value)->unique();
-        $users = User::whereIn('no_induk', $codes)->get();
+
+        // Jadwal memakai kode internal (21, 14, ...), sedangkan users.no_induk berisi NIP.
+        // Jadi kode saja tidak cukup: cocokkan juga lewat nama guru (core name + token).
+        $users = User::query()->get();
         $usersByCode = $users->keyBy(fn ($user) => (string) $user->no_induk);
+        $userMatchCache = [];
 
         $absences = Absensi::whereBetween('tgl_masuk', [$start->toDateString(), $end->toDateString()])
             ->get()
             ->groupBy(fn ($absence) => (string) $absence->user_id . '|' . Carbon::parse($absence->tgl_masuk)->toDateString());
 
         $absenceUserIds = $absences->flatten()->pluck('user_id')->filter()->map(fn ($value) => (string) $value)->unique();
-        $absenceUsers = User::whereIn('user_id', $absenceUserIds)->get()->keyBy(fn ($user) => (string) $user->user_id);
-        $allUsers = $users->merge($absenceUsers)->keyBy(fn ($user) => (string) $user->user_id);
+        $absenceUsersQuery = User::whereIn('user_id', $absenceUserIds);
+        if ($role !== null) {
+            $absenceUsersQuery->where('role', $role);
+        }
+        $absenceUsers = $absenceUsersQuery->get()->keyBy(fn ($user) => (string) $user->user_id);
 
         $teachers = [];
         $scheduleByDay = [];
-        foreach ($schedules as $schedule) {
+        // Jadwal guru hanya relevan untuk role guru (atau tanpa filter role).
+        $includeSchedules = $role === null || $role === 'guru';
+        foreach ($includeSchedules ? $schedules : collect() as $schedule) {
             $dayName = strtolower((string) ($schedule->hari?->hari ?? ''));
-            $user = $usersByCode->get((string) $schedule->kode_guru);
+            $cacheKey = $this->normalizeName($schedule->nama_guru) . '|' . $schedule->kode_guru;
+            if (!array_key_exists($cacheKey, $userMatchCache)) {
+                $userMatchCache[$cacheKey] = $this->matchUser($users, $usersByCode, (string) $schedule->kode_guru, $schedule->nama_guru);
+            }
+            $user = $userMatchCache[$cacheKey];
+
+            // Filter role: jadwal yang tidak bisa dipetakan ke user hanya dipakai saat role guru.
+            if ($role !== null && $user !== null && $user->role !== $role) {
+                continue;
+            }
+            if ($role !== null && $user === null && $role !== 'guru') {
+                continue;
+            }
+
             $identity = $user?->user_id
                 ? 'user:' . $user->user_id
                 : 'schedule:' . $schedule->kode_guru . ':' . $schedule->nama_guru;
@@ -95,11 +122,32 @@ class GuruKehadiranReportService
                 $teachers[$identity] = [
                     'name' => $user?->name ?? $schedule->nama_guru,
                     'code' => (string) $schedule->kode_guru,
+                    'role' => $user?->role ?? 'guru',
                     'days' => [],
                 ];
             }
 
             $scheduleByDay[$dayName][$identity] = $schedule;
+        }
+
+        // Role selain guru tidak punya jadwal wajib, jadi seluruh user role tersebut
+        // ditampilkan agar rekap per role (dan full semua role) tetap lengkap.
+        if ($role !== 'guru') {
+            $nonGuruUsers = $role === null
+                ? $users->where('role', '!=', 'guru')
+                : $users->where('role', $role);
+
+            foreach ($nonGuruUsers as $user) {
+                $identity = 'user:' . $user->user_id;
+                if (!isset($teachers[$identity])) {
+                    $teachers[$identity] = [
+                        'name' => $user->name,
+                        'code' => (string) $user->no_induk,
+                        'role' => $user->role,
+                        'days' => [],
+                    ];
+                }
+            }
         }
 
         // Guru yang tidak memiliki jadwal tetapi melakukan absensi tetap tampil sebagai opsional.
@@ -109,6 +157,7 @@ class GuruKehadiranReportService
                 $teachers[$identity] = [
                     'name' => $user->name,
                     'code' => (string) $user->no_induk,
+                    'role' => $user->role,
                     'days' => [],
                 ];
             }
@@ -119,6 +168,7 @@ class GuruKehadiranReportService
             $summary[$identity] = [
                 'Nama Guru' => $teacher['name'],
                 'Kode Guru' => $teacher['code'],
+                'Role' => $teacher['role'] ?? '-',
                 'H' => 0,
                 'DL' => 0,
                 'S' => 0,
@@ -135,7 +185,11 @@ class GuruKehadiranReportService
                 $dayName = strtolower(self::DAY_NAMES[$date->dayOfWeekIso]);
                 $schedule = $scheduleByDay[$dayName][$identity] ?? null;
                 $attendance = $this->attendanceFor($absences, $this->identityUserId($identity), $dateKey);
-                $required = $schedule !== null;
+
+                // Role non-guru tidak punya jadwal shift di tabel jadwal_gurus,
+                // sehingga seluruh hari kerja pada periode dianggap wajib.
+                $requireAllDays = ($teacher['role'] ?? 'guru') !== 'guru';
+                $required = $schedule !== null || $requireAllDays;
 
                 if ($required) {
                     $summary[$identity]['_wajib']++;
@@ -168,7 +222,18 @@ class GuruKehadiranReportService
             'dates' => $dates,
             'teachers' => array_values($teachers),
             'summary' => array_values($summary),
+            'role' => $role,
         ];
+    }
+
+    /**
+     * Normalisasi filter role: kosong / all / semua berarti tanpa filter.
+     */
+    public function normalizeRole(?string $role): ?string
+    {
+        $role = strtolower(trim((string) $role));
+
+        return in_array($role, ['', 'all', 'semua', 'full'], true) ? null : $role;
     }
 
     private function attendanceFor(Collection $absences, string $userId, string $date): ?Absensi
@@ -250,5 +315,88 @@ class GuruKehadiranReportService
     private function identityUserId(string $identity): string
     {
         return str_starts_with($identity, 'user:') ? substr($identity, 5) : '';
+    }
+
+    private function normalizeName(?string $name): string
+    {
+        $name = strtolower(trim((string) $name));
+        $name = preg_replace('/[^a-z0-9]+/', ' ', $name) ?? '';
+
+        return trim(preg_replace('/\s+/', ' ', $name) ?? '');
+    }
+
+    private function nameCore(?string $name): string
+    {
+        // Nama sebelum koma (tanpa gelar) biasanya cukup unik.
+        $beforeComma = explode(',', (string) $name, 2)[0];
+
+        return $this->normalizeName($beforeComma);
+    }
+
+    private function nameTokens(?string $name): array
+    {
+        $stop = [
+            'pd', 'kom', 'hi', 'ma', 'se', 'mm', 'sn', 'tp', 'ak', 'gr', 'tr',
+            'psi', 'sos', 'kel', 'mat', 'si', 'ssi', 'st', 'mt', 'mph', 'drs',
+            'dr', 'spd', 'ssos', 'spsi', 'skom', 'sip', 'sh', 'shum',
+        ];
+
+        return collect(explode(' ', $this->normalizeName($name)))
+            ->reject(fn ($token) => $token === '' || strlen($token) <= 1 || in_array($token, $stop, true))
+            ->values()
+            ->all();
+    }
+
+    private function matchUser(Collection $users, Collection $usersByCode, string $code, ?string $name): ?User
+    {
+        if ($code !== '' && $usersByCode->has($code)) {
+            return $usersByCode->get($code);
+        }
+
+        $full = $this->normalizeName($name);
+        $core = $this->nameCore($name);
+
+        foreach ($users as $user) {
+            if ($this->normalizeName($user->name) === $full) {
+                return $user;
+            }
+        }
+
+        if ($core !== '') {
+            foreach ($users as $user) {
+                if ($this->nameCore($user->name) === $core) {
+                    return $user;
+                }
+            }
+        }
+
+        // Fuzzy terbatas: hanya cocokkan bila seluruh token nama (tanpa gelar)
+        // merupakan bagian dari nama user. Mencegah salah cocok antar guru.
+        $scheduleTokens = $this->nameTokens($name);
+        if (empty($scheduleTokens)) {
+            return null;
+        }
+
+        $best = null;
+        $bestScore = 0.0;
+        foreach ($users as $user) {
+            $userTokens = $this->nameTokens($user->name);
+            if (empty($userTokens)) {
+                continue;
+            }
+
+            $shared = count(array_intersect($scheduleTokens, $userTokens));
+            if ($shared === 0) {
+                continue;
+            }
+
+            $score = $shared / min(count($scheduleTokens), count($userTokens));
+            if ($score > $bestScore) {
+                $bestScore = $score;
+                $best = $user;
+            }
+        }
+
+        return $bestScore >= 0.99 ? $best : null;
     }
 }

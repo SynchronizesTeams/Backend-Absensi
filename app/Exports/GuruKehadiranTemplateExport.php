@@ -18,7 +18,7 @@ use PhpOffice\PhpSpreadsheet\Worksheet\PageSetup;
 
 class GuruKehadiranTemplateExport implements FromArray, WithEvents, WithTitle, ShouldAutoSize
 {
-    public function __construct(private Carbon $start, private Carbon $end)
+    public function __construct(private Carbon $start, private Carbon $end, private ?string $role = null)
     {
     }
 
@@ -41,7 +41,8 @@ class GuruKehadiranTemplateExport implements FromArray, WithEvents, WithTitle, S
 
     private function render(Worksheet $sheet): void
     {
-        $report = app(GuruKehadiranReportService::class)->buildGrid($this->start, $this->end);
+        $report = app(GuruKehadiranReportService::class)->buildGrid($this->start, $this->end, $this->role);
+        $roleLabel = $report['role'] ? ucwords(str_replace('-', ' ', $report['role'])) : 'Semua Role';
         $dates = array_values($report['dates']);
         $teachers = $report['teachers'];
         $summary = $report['summary'];
@@ -59,10 +60,10 @@ class GuruKehadiranTemplateExport implements FromArray, WithEvents, WithTitle, S
         $sheet->setCellValue('A2', 'SMK PLUS PELITA NUSANTARA');
         $sheet->setCellValue('A3', 'TAHUN AJARAN 2026/2027');
         $sheet->setCellValue('A4', 'REKAP PRESENSI GURU');
-        $sheet->setCellValue('A5', 'Periode ' . $firstDate->format('d') . '–' . $lastDate->format('d') . ' ' . $monthName . ' | TA 2026/2027');
+        $sheet->setCellValue('A5', 'Periode ' . $firstDate->format('d') . '–' . $lastDate->format('d') . ' ' . $monthName . ' | TA 2026/2027 | Role: ' . $roleLabel);
         $sheet->setCellValue('A6', 'Batas Jam Masuk (WIB): 07:30');
         $sheet->setCellValue('A7', 'Baris Data: [M] Jam Masuk (HH:MM) | [P] Jam Pulang (HH:MM) | [St] Status & Menit Telat');
-        $sheet->setCellValue('A8', 'Status: H = Hadir Tepat | T(Xm) = Terlambat X Menit | DL = Dinas Luar (Hadir) | S = Sakit | I = Izin | A = Alpa | Hari opsional tanpa absensi dikosongkan');
+        $sheet->setCellValue('A8', 'Status: H = Hadir Tepat | T(Xm) = Telat X menit (absen lewat 07:30) | DL = Dinas Luar | S = Sakit | I = Izin | A = Alpa | Warna: H hijau, T oranye, I kuning, A merah');
         $sheet->setCellValue('A9', 'No');
         $sheet->setCellValue('B9', 'Nama Guru / Staff');
         $sheet->setCellValue('C9', 'Ket');
@@ -92,6 +93,14 @@ class GuruKehadiranTemplateExport implements FromArray, WithEvents, WithTitle, S
                 $sheet->setCellValue($column . $row, $day['in']);
                 $sheet->setCellValue($column . ($row + 1), $day['out']);
                 $sheet->setCellValue($column . ($row + 2), $day['status']);
+
+                $color = $this->statusColor((string) ($day['status'] ?? ''));
+                if ($color !== null) {
+                    $statusCell = $column . ($row + 2);
+                    $sheet->getStyle($statusCell)->getFill()
+                        ->setFillType(Fill::FILL_SOLID)
+                        ->getStartColor()->setARGB($color);
+                }
             }
 
             $values = [$sum['H'] ?? 0, $sum['DL'] ?? 0, $sum['S'] ?? 0, $sum['I'] ?? 0, $sum['A'] ?? 0, $sum['Freq'] ?? 0, $sum['Menit'] ?? 0, min(100, $sum['% Hadir'] ?? 0) . '%'];
@@ -141,5 +150,28 @@ class GuruKehadiranTemplateExport implements FromArray, WithEvents, WithTitle, S
         $sheet->getPageMargins()->setTop(0.25)->setBottom(0.25)->setLeft(0.2)->setRight(0.2);
         $sheet->setAutoFilter('A9:' . $lastColumnLetter . ($row - 1));
         $sheet->getPageSetup()->setPrintArea('A1:' . $lastColumnLetter . ($row - 1));
+    }
+
+    /**
+     * Warna status: H hijau, T oranye, I kuning, A merah.
+     */
+    private function statusColor(string $status): ?string
+    {
+        if ($status === '') {
+            return null;
+        }
+        if (str_starts_with($status, 'T(')) {
+            return 'FFC000'; // oranye (telat)
+        }
+
+        return match ($status) {
+            'H' => '92D050',  // hijau  (hadir tepat waktu / hadir)
+            'I' => 'FFFF00',  // kuning (izin)
+            'A' => 'FF0000',  // merah  (alpa)
+            'S' => '9DC3E6',  // biru muda (sakit)
+            'DL' => 'BDD7EE', // biru (dinas luar)
+            'C' => 'D9D9D9',  // abu (cuti)
+            default => null,
+        };
     }
 }
