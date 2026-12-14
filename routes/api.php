@@ -107,3 +107,7 @@ Route::middleware('auth:sanctum')->group(function () {
 Route::get('/waktu-server', function () {
     return now()->toDateTimeString();
 });
+
+Route::get('/rekap-kehadiran-guru/roles', [GuruKehadiranReportController::class, 'roles']);
+Route::get('/rekap-kehadiran-guru', [GuruKehadiranReportController::class, 'preview']);
+Route::get('/export-kehadiran-guru', [GuruKehadiranReportController::class, 'export']);
